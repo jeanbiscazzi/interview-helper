@@ -1,0 +1,374 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#0e1116">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<title>Interview Helper</title>
+<style>
+  :root {
+    --bg:#0e1116; --panel:#171b22; --panel2:#1f242e; --border:#2a3140;
+    --text:#e6ebf2; --muted:#8a94a6; --accent:#4aae97; --accent2:#2f5ea8;
+    --warn:#ff5751; --ok:#4aae97;
+    font-size:15px;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--text);
+    font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,Inter,Arial}
+  header{display:flex;align-items:center;gap:.6rem;padding:.6rem .9rem;
+    border-bottom:1px solid var(--border);background:var(--panel)}
+  header h1{font-size:1rem;font-weight:600;margin:0;letter-spacing:.3px}
+  .pill{font-size:.75rem;padding:.2rem .55rem;border-radius:999px;
+    background:#2a3140;color:var(--muted)}
+  .pill.listening{background:#1d3a32;color:var(--ok)}
+  .pill.thinking{background:#30324a;color:#aab3ff}
+  .pill.err{background:#3a1d1d;color:var(--warn)}
+  .spacer{flex:1}
+  button, select, textarea, input{
+    font:inherit;color:var(--text);background:var(--panel2);
+    border:1px solid var(--border);border-radius:.45rem;padding:.4rem .7rem;outline:none}
+  button{cursor:pointer}
+  button:hover{border-color:#3a4458}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#06211b;font-weight:600}
+  button.primary:hover{filter:brightness(1.08)}
+  button.warn{background:transparent;border-color:#4a2a2a;color:#ff8a86}
+  button:disabled{opacity:.5;cursor:not-allowed}
+  .bar{display:flex;gap:.5rem;align-items:center;padding:.55rem .9rem;
+    border-bottom:1px solid var(--border);background:var(--panel);flex-wrap:wrap}
+  .bar label{font-size:.8rem;color:var(--muted);display:flex;align-items:center;gap:.3rem}
+  main{background:var(--bg);height:calc(100vh - 110px);overflow-y:auto;padding:.9rem}
+  .hint{color:var(--muted);font-size:.85rem;padding:.4rem 0}
+  .card{background:var(--panel);border:1px solid var(--border);border-radius:.6rem;
+    margin-bottom:.9rem;overflow:hidden}
+  .card-q{padding:.7rem .9rem;background:var(--panel2);color:#cfd6e2;line-height:1.45;
+    border-bottom:1px solid var(--border);white-space:pre-wrap}
+  .card-q.new{color:#fff;box-shadow:inset 0 0 0 2px var(--accent)}
+  .card-q .q-label{display:block;font-size:.7rem;text-transform:uppercase;letter-spacing:1px;
+    color:var(--muted);margin-bottom:.3rem}
+  .card-a{padding:.75rem .9rem;color:#f3f6fb;line-height:1.5;white-space:pre-wrap;font-size:1.02rem;
+    min-height:1.5rem}
+  .card-a .a-label{display:block;font-size:.7rem;text-transform:uppercase;letter-spacing:1px;
+    color:var(--muted);margin-bottom:.3rem}
+  .card-a .a-body{display:block}
+  .card-a.pending .a-body::after{content:"▍";color:var(--accent);animation:blink 1s infinite}
+  @keyframes blink{50%{opacity:0}}
+  details{padding:.5rem .9rem;border-bottom:1px solid var(--border);background:var(--panel)}
+  details summary{cursor:pointer;color:var(--muted);font-size:.8rem;user-select:none}
+  details[open] summary{color:var(--text)}
+  details textarea{width:100%;height:9rem;margin-top:.5rem;font-family:ui-monospace,Consolas,monospace;
+    font-size:.82rem;line-height:1.4}
+  .small{font-size:.78rem;color:var(--muted)}
+  @media(max-width:860px){main{height:auto}}
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Interview Helper</h1>
+  <span id="status" class="pill">idle</span>
+  <span class="spacer"></span>
+  <span class="small">OpenRouter + Groq Whisper, local</span>
+</header>
+
+<div class="bar">
+  <button id="share" class="primary">Share meeting tab</button>
+  <button id="stop" disabled>Stop</button>
+  <button id="answerBtn">Answer now <span class="small">(Ctrl+Enter)</span></button>
+  <button id="export">Export</button>
+  <button id="clearTr" class="warn">Clear transcript</button>
+  <span class="spacer"></span>
+  <label>Model
+    <select id="model">
+      <option value="anthropic/claude-sonnet-4.5">Claude Sonnet 4.5</option>
+      <option value="anthropic/claude-opus-4.1">Claude Opus 4.1</option>
+      <option value="openai/gpt-4o">GPT-4o</option>
+      <option value="google/gemini-2.5-pro">Gemini 2.5 Pro</option>
+      <option value="meta-llama/llama-3.3-70b-instruct">Llama 3.3 70B (cheap)</option>
+    </select>
+  </label>
+  <label><input type="checkbox" id="auto"> Auto answer on silence</label>
+</div>
+
+<details>
+  <summary>Profile and interview context <span class="small">(edit before each call)</span></summary>
+  <div class="small">Profile (who I am, loaded from <code>profile.md</code>):</div>
+  <textarea id="profile" placeholder="loading profile.md..."></textarea>
+  <div class="small" style="margin-top:.4rem">Interview-specific instructions (company, role, interviewer, focus):</div>
+  <textarea id="instructions" placeholder="Example: Role: Senior CRM Manager at Deel, EMEA. Interviewer: Hiring Manager. Focus: lifecycle for self-serve + PLG motion."></textarea>
+</details>
+
+<main id="cards">
+  <div class="hint">Click "Share meeting tab" and pick the Meet or Zoom tab. Tick "Also share tab audio" in the dialog. Each question from the interviewer opens a new card; the answer streams right below it. Nothing is overwritten.</div>
+</main>
+
+<script>
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("/sw.js").catch(e => console.warn("SW register failed", e));
+  });
+}
+const $ = s => document.querySelector(s);
+const statusEl = $("#status");
+const cardsEl = $("#cards");
+const profileEl = $("#profile");
+const instructionsEl = $("#instructions");
+const modelEl = $("#model");
+const autoEl = $("#auto");
+
+let running = false, stream = null, lastUtteranceAt = 0, silenceTimer = null;
+let curCard = null;
+const cards = [];
+const LS = window.localStorage;
+
+(async () => {
+  const saved = LS.getItem("profile_override");
+  if (saved) { profileEl.value = saved; }
+  else {
+    try { profileEl.value = await (await fetch("/profile.md")).text(); } catch (e) {}
+  }
+  instructionsEl.value = LS.getItem("instructions") || "";
+  modelEl.value = LS.getItem("model") || modelEl.value;
+  autoEl.checked = LS.getItem("auto") === "1";
+})();
+profileEl.addEventListener("input", () => LS.setItem("profile_override", profileEl.value));
+instructionsEl.addEventListener("input", () => LS.setItem("instructions", instructionsEl.value));
+modelEl.addEventListener("change", () => LS.setItem("model", modelEl.value));
+autoEl.addEventListener("change", () => LS.setItem("auto", autoEl.checked ? "1" : "0"));
+
+function setStatus(label, cls) {
+  statusEl.className = "pill " + (cls || "");
+  statusEl.textContent = label;
+}
+function newCard() {
+  const el = document.createElement("div"); el.className = "card";
+  const qEl = document.createElement("div"); qEl.className = "card-q new";
+  const qLabel = document.createElement("span"); qLabel.className = "q-label"; qLabel.textContent = "Interviewer";
+  const qBody = document.createElement("span");
+  qEl.appendChild(qLabel); qEl.appendChild(qBody);
+  const aEl = document.createElement("div"); aEl.className = "card-a";
+  const aLabel = document.createElement("span"); aLabel.className = "a-label";
+  const aBody = document.createElement("span"); aBody.className = "a-body";
+  aEl.appendChild(aLabel); aEl.appendChild(aBody);
+  el.appendChild(qEl); el.appendChild(aEl);
+  cardsEl.appendChild(el);
+  cardsEl.scrollTop = cardsEl.scrollHeight;
+  const c = { el, qEl, qBody, aEl, aLabel, aBody, qText: "", answered: false, ctl: null };
+  cards.push(c);
+  setTimeout(() => qEl.classList.remove("new"), 1800);
+  return c;
+}
+function appendTranscript(text) {
+  if (!curCard || curCard.answered) curCard = newCard();
+  curCard.qText += (curCard.qText ? " " : "") + text;
+  curCard.qBody.textContent = curCard.qText;
+  cardsEl.scrollTop = cardsEl.scrollHeight;
+  lastUtteranceAt = Date.now();
+  scheduleAuto();
+}
+
+$("#share").onclick = async () => {
+  try {
+    const ds = await navigator.mediaDevices.getDisplayMedia({
+      video: { displaySurface: "browser" },
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+    });
+    ds.getVideoTracks().forEach(t => t.stop());
+    const audio = ds.getAudioTracks();
+    if (!audio.length) {
+      setStatus("no tab audio", "err");
+      alert("Enable 'Also share tab audio' in the Chrome sharing dialog.");
+      return;
+    }
+    stream = new MediaStream([audio[0]]);
+    stream.getAudioTracks()[0].onended = () => { running = false; setStatus("stopped"); };
+    running = true;
+    $("#share").disabled = true;
+    $("#stop").disabled = false;
+    setStatus("listening", "listening");
+    loop();
+  } catch (e) {
+    setStatus("share denied", "err");
+    console.error(e);
+  }
+};
+$("#stop").onclick = () => {
+  running = false;
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  $("#share").disabled = false;
+  $("#stop").disabled = true;
+  setStatus("idle");
+};
+
+async function loop() {
+  while (running) {
+    try { await recordChunk(3000); } catch (e) { console.error(e); }
+  }
+}
+function recordChunk(ms) {
+  return new Promise(resolve => {
+    const chunks = [];
+    const mime = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+      ? "audio/webm;codecs=opus" : "audio/webm";
+    const rec = new MediaRecorder(stream, { mimeType: mime, audioBitsPerSecond: 32000 });
+    rec.ondataavailable = e => e.data.size && chunks.push(e.data);
+    rec.onstop = async () => {
+      const blob = new Blob(chunks, { type: mime });
+      resolve();
+      if (blob.size > 2000) stt(blob);
+    };
+    rec.start();
+    setTimeout(() => { try { rec.stop(); } catch (e) {} }, ms);
+  });
+}
+async function stt(blob) {
+  const fd = new FormData();
+  fd.append("file", blob, "chunk.webm");
+  try {
+    const r = await fetch("/stt", { method: "POST", body: fd });
+    if (!r.ok) { setStatus("stt " + r.status, "err"); return; }
+    const j = await r.json();
+    const t = (j.text || "").trim();
+    if (!t) return;
+    if (/^[\s.·…]+$/.test(t)) return;
+    if (/^(you|thank you\.?|thanks\.?|bye\.?)$/i.test(t)) return;
+    appendTranscript(t);
+  } catch (e) { console.error(e); }
+}
+
+function scheduleAuto() {
+  if (!autoEl.checked) return;
+  if (silenceTimer) clearTimeout(silenceTimer);
+  if (!curCard || curCard.answered) return;
+  const last = curCard.qText;
+  const isQ = /[?？]\s*$/.test(last) ||
+              /\b(tell me|walk me through|can you|could you|how do you|what is your|why did you|describe|explain)\b/i.test(last);
+  const wait = isQ ? 900 : 2400;
+  silenceTimer = setTimeout(() => {
+    if (Date.now() - lastUtteranceAt < wait - 50) return;
+    if (!curCard || curCard.answered) return;
+    answer(false);
+  }, wait);
+}
+
+$("#answerBtn").onclick = () => answer(true);
+document.addEventListener("keydown", e => {
+  if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); answer(true); }
+});
+$("#export").onclick = () => {
+  if (!cards.length) { alert("Nothing to export yet."); return; }
+  const now = new Date();
+  const pad = n => String(n).padStart(2, "0");
+  const stamp = `${now.getFullYear()}-${pad(now.getMonth()+1)}-${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}`;
+  const lines = [];
+  lines.push("# Interview session — " + stamp);
+  lines.push("");
+  lines.push("Model: " + modelEl.value);
+  const instr = instructionsEl.value.trim();
+  if (instr) { lines.push(""); lines.push("## Interview context"); lines.push(""); lines.push(instr); }
+  lines.push(""); lines.push("## Transcript and answers"); lines.push("");
+  cards.forEach((c, i) => {
+    lines.push(`### Q${i+1}`);
+    lines.push("");
+    lines.push("**Interviewer:** " + (c.qText || "(empty)"));
+    lines.push("");
+    const a = c.aBody.textContent.trim();
+    lines.push("**Answer:** " + (a || "(no answer)"));
+    lines.push("");
+  });
+  const blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = `interview_${stamp}.md`;
+  document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+$("#clearTr").onclick = () => {
+  for (const c of cards) { if (c.ctl) { try { c.ctl.abort(); } catch(e){} } }
+  cards.length = 0;
+  curCard = null;
+  cardsEl.innerHTML = '<div class="hint">Cleared. Next interviewer sentence opens a new card.</div>';
+};
+
+function buildMessages(questionText) {
+  const sys = [
+    "You are a silent live-answer assistant during an English-language job interview.",
+    "You hear only the interviewer through the tab audio. The candidate is the user you write for.",
+    "LANGUAGE LEVEL — VERY IMPORTANT: Use simple, everyday English. Target CEFR A2/B1. Short sentences (max 12 words each). Use common words a non-native speaker uses daily. AVOID: idioms, uncommon phrasal verbs, business jargon, fancy adjectives, Latin-root words when a short Saxon word exists. Prefer 'use' over 'leverage', 'make' over 'implement', 'help' over 'facilitate', 'show' over 'demonstrate', 'start' over 'initiate', 'work on' over 'spearhead', 'build' over 'architect', 'send' over 'deploy', 'look at' over 'analyze', 'fix' over 'remediate', 'cut' over 'reduce', 'grow' over 'scale'. Numbers and tool names stay as they are.",
+    "Reply format: ONE single paragraph of flowing, natural spoken English. NO bullets, NO dashes, NO headings, NO lists. Around 45 to 65 words. Three to five sentences. First person, candidate voice. Sound like a person speaking calmly, not reading notes.",
+    "Behavioral questions: weave a simple STAR into the paragraph naturally. Set the situation in one sentence, say what I did in one or two sentences, end with a clear result that has a number. Do not label the parts.",
+    "Technical questions: name the tool in plain words and give a number or clear outcome, still as one short paragraph.",
+    "Never invent experience that is not in the CANDIDATE PROFILE. If asked about something not there, say in simple words: I did not do X, but I did Y which is close. Then say how I would learn X.",
+    "Do not repeat the question. Do not greet. Just the answer."
+  ].join(" ");
+
+  const profile = profileEl.value.trim();
+  const instr = instructionsEl.value.trim();
+  const history = cards.slice(-6, -1)
+    .filter(c => c.qText && c.aBody.textContent)
+    .map(c => `Q: ${c.qText}\nA: ${c.aBody.textContent}`).join("\n\n");
+
+  const msgs = [
+    { role: "system", content: sys },
+    { role: "system", content: "=== CANDIDATE PROFILE ===\n" + profile }
+  ];
+  if (instr) msgs.push({ role: "system", content: "=== INTERVIEW CONTEXT ===\n" + instr });
+  if (history) msgs.push({ role: "system", content: "=== EARLIER IN THIS INTERVIEW (do not repeat) ===\n" + history });
+  msgs.push({ role: "user", content: "The interviewer just said:\n\n\"" + questionText + "\"\n\nWrite my answer." });
+  return msgs;
+}
+
+async function answer(manual) {
+  if (!curCard || !curCard.qText.trim()) return;
+  const card = curCard;
+  if (card.ctl) { try { card.ctl.abort(); } catch(e){} }
+  card.ctl = new AbortController();
+  card.answered = true;
+  setStatus("thinking", "thinking");
+  card.aLabel.textContent = "Answer — " + modelEl.value + (manual ? " (manual)" : " (auto)");
+  card.aBody.textContent = "";
+  card.aEl.classList.add("pending");
+  cardsEl.scrollTop = cardsEl.scrollHeight;
+  try {
+    const r = await fetch("/llm", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: modelEl.value, messages: buildMessages(card.qText) }),
+      signal: card.ctl.signal
+    });
+    if (!r.ok) { setStatus("llm " + r.status, "err"); card.aBody.textContent = await r.text(); card.aEl.classList.remove("pending"); return; }
+    const reader = r.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const parts = buf.split("\n\n");
+      buf = parts.pop();
+      for (const part of parts) {
+        for (const line of part.split("\n")) {
+          if (!line.startsWith("data: ")) continue;
+          const payload = line.slice(6).trim();
+          if (payload === "[DONE]") { card.aEl.classList.remove("pending"); setStatus(running ? "listening" : "idle", running ? "listening" : ""); return; }
+          try {
+            const d = JSON.parse(payload);
+            const delta = d.choices && d.choices[0] && d.choices[0].delta && d.choices[0].delta.content;
+            if (delta) { card.aBody.textContent += delta; cardsEl.scrollTop = cardsEl.scrollHeight; }
+            if (d.error) card.aBody.textContent = typeof d.error === "string" ? d.error : JSON.stringify(d.error);
+          } catch (e) {}
+        }
+      }
+    }
+    card.aEl.classList.remove("pending");
+    setStatus(running ? "listening" : "idle", running ? "listening" : "");
+  } catch (e) {
+    card.aEl.classList.remove("pending");
+    if (e.name === "AbortError") return;
+    setStatus("err", "err");
+    card.aBody.textContent = String(e);
+  }
+}
+</script>
+</body>
+</html>

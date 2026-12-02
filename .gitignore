@@ -1,0 +1,8 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+profile.md
+sessions/
+server.log
+*.md.bak
