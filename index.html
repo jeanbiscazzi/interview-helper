@@ -81,7 +81,9 @@
   <span class="spacer"></span>
   <label>Model
     <select id="model">
+      <option value="openai/gpt-4.1">GPT-4.1 (fast, recommended)</option>
       <option value="anthropic/claude-sonnet-4.5">Claude Sonnet 4.5</option>
+      <option value="anthropic/claude-haiku-4.5">Claude Haiku 4.5 (fast)</option>
       <option value="anthropic/claude-opus-4.1">Claude Opus 4.1</option>
       <option value="openai/gpt-4o">GPT-4o</option>
       <option value="google/gemini-2.5-pro">Gemini 2.5 Pro</option>
@@ -122,13 +124,18 @@ let curCard = null;
 const cards = [];
 const LS = window.localStorage;
 
+function hashStr(x){let h=0;for(let i=0;i<x.length;i++){h=(h*31+x.charCodeAt(i))|0;}return String(h);}
+async function loadSynced(el, url, lsKey, hashKey) {
+  let srv = "";
+  try { srv = (await (await fetch(url)).text()).trim(); } catch (e) {}
+  const saved = LS.getItem(lsKey);
+  const h = srv ? hashStr(srv) : "";
+  if (srv && LS.getItem(hashKey) !== h) { el.value = srv; LS.setItem(lsKey, srv); LS.setItem(hashKey, h); }
+  else { el.value = saved || srv || ""; }
+}
 (async () => {
-  const saved = LS.getItem("profile_override");
-  if (saved) { profileEl.value = saved; }
-  else {
-    try { profileEl.value = await (await fetch("/profile.md")).text(); } catch (e) {}
-  }
-  instructionsEl.value = LS.getItem("instructions") || "";
+  await loadSynced(profileEl, "/profile.md", "profile_override", "profile_srv_hash");
+  await loadSynced(instructionsEl, "/instructions.md", "instructions", "instructions_srv_hash");
   modelEl.value = LS.getItem("model") || modelEl.value;
   autoEl.checked = LS.getItem("auto") === "1";
 })();
@@ -160,6 +167,16 @@ function newCard() {
   return c;
 }
 function appendTranscript(text) {
+  // The end of the question arrived right after an auto answer started:
+  // keep it in the same card and answer again with the full question.
+  if (curCard && curCard.answered && curCard.mode === "auto" &&
+      Date.now() - curCard.answeredAt < 3000) {
+    curCard.qText += " " + text;
+    curCard.qBody.textContent = curCard.qText;
+    lastUtteranceAt = Date.now();
+    answer(false, true);
+    return;
+  }
   if (!curCard || curCard.answered) curCard = newCard();
   curCard.qText += (curCard.qText ? " " : "") + text;
   curCard.qBody.textContent = curCard.qText;
@@ -184,6 +201,8 @@ $("#share").onclick = async () => {
     stream = new MediaStream([audio[0]]);
     stream.getAudioTracks()[0].onended = () => { running = false; setStatus("stopped"); };
     running = true;
+    setupVad();
+    fetch("/warm").catch(() => {});
     $("#share").disabled = true;
     $("#stop").disabled = false;
     setStatus("listening", "listening");
@@ -196,38 +215,95 @@ $("#share").onclick = async () => {
 $("#stop").onclick = () => {
   running = false;
   if (stream) stream.getTracks().forEach(t => t.stop());
+  if (audioCtx) { audioCtx.close().catch(() => {}); audioCtx = null; analyser = null; }
   $("#share").disabled = false;
   $("#stop").disabled = true;
   setStatus("idle");
 };
 
+// ---- Audio: cut chunks at natural pauses (simple voice detection) ----
+// A chunk ends when the interviewer pauses (after at least MIN_MS), or at MAX_MS.
+// Silent chunks are not sent, which keeps us under the Groq free limit.
+const MIN_MS = 2500, MAX_MS = 7000, PAUSE_MS = 550, TICK_MS = 50;
+let audioCtx = null, analyser = null, vadBuf = null, noiseFloor = 0.003;
+let curRec = null;
+const pendingStt = new Set();
+
+function setupVad() {
+  try {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const src = audioCtx.createMediaStreamSource(stream);
+    analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 1024;
+    src.connect(analyser);            // not connected to speakers: no echo
+    vadBuf = new Float32Array(analyser.fftSize);
+  } catch (e) { console.warn("VAD off", e); analyser = null; }
+}
+function rms() {
+  if (!analyser) return 1;            // no VAD: treat as speech, fixed-size chunks
+  analyser.getFloatTimeDomainData(vadBuf);
+  let s = 0; for (let i = 0; i < vadBuf.length; i++) s += vadBuf[i] * vadBuf[i];
+  return Math.sqrt(s / vadBuf.length);
+}
+function isSpeech(level) {
+  // slow-moving noise floor: follows quiet moments, ignores speech peaks
+  if (level < noiseFloor) noiseFloor = level * 0.3 + noiseFloor * 0.7;
+  else noiseFloor += (level - noiseFloor) * 0.002;
+  return level > Math.max(noiseFloor * 3, 0.006);
+}
+
 async function loop() {
   while (running) {
-    try { await recordChunk(3000); } catch (e) { console.error(e); }
+    try { await recordChunk(); } catch (e) { console.error(e); }
   }
 }
-function recordChunk(ms) {
+function recordChunk() {
   return new Promise(resolve => {
     const chunks = [];
     const mime = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
       ? "audio/webm;codecs=opus" : "audio/webm";
     const rec = new MediaRecorder(stream, { mimeType: mime, audioBitsPerSecond: 32000 });
+    const t0 = Date.now();
+    let hadSpeech = false, lastSpeech = t0;
+    const iv = setInterval(() => {
+      const now = Date.now(), el = now - t0;
+      if (isSpeech(rms())) { hadSpeech = true; lastSpeech = now; }
+      const paused = hadSpeech && now - lastSpeech >= PAUSE_MS;
+      if (el >= MAX_MS || (el >= MIN_MS && (paused || !hadSpeech && el >= 4000))) {
+        try { rec.stop(); } catch (e) {}
+      }
+    }, TICK_MS);
     rec.ondataavailable = e => e.data.size && chunks.push(e.data);
-    rec.onstop = async () => {
+    rec.onstop = () => {
+      clearInterval(iv);
+      if (curRec === rec) curRec = null;
       const blob = new Blob(chunks, { type: mime });
+      if (hadSpeech && blob.size > 2000) {
+        const p = stt(blob);
+        pendingStt.add(p);
+        p.finally(() => pendingStt.delete(p));
+      }
       resolve();
-      if (blob.size > 2000) stt(blob);
     };
+    curRec = rec;
     rec.start();
-    setTimeout(() => { try { rec.stop(); } catch (e) {} }, ms);
   });
+}
+// Ctrl+Enter: close the chunk being recorded now and wait for every
+// transcription in flight, so the answer sees the whole question.
+async function flushAudio() {
+  const rec = curRec;
+  if (rec && rec.state === "recording") {
+    await new Promise(res => { rec.addEventListener("stop", res, { once: true }); rec.stop(); });
+  }
+  if (pendingStt.size) await Promise.allSettled([...pendingStt]);
 }
 async function stt(blob) {
   const fd = new FormData();
   fd.append("file", blob, "chunk.webm");
   try {
     const r = await fetch("/stt", { method: "POST", body: fd });
-    if (!r.ok) { setStatus("stt " + r.status, "err"); return; }
+    if (!r.ok) { setStatus("stt " + r.status, "err"); console.warn("stt", r.status, await r.text()); return; }
     const j = await r.json();
     const t = (j.text || "").trim();
     if (!t) return;
@@ -244,7 +320,7 @@ function scheduleAuto() {
   const last = curCard.qText;
   const isQ = /[?？]\s*$/.test(last) ||
               /\b(tell me|walk me through|can you|could you|how do you|what is your|why did you|describe|explain)\b/i.test(last);
-  const wait = isQ ? 900 : 2400;
+  const wait = isQ ? 700 : 1800;   // chunks already end at a pause
   silenceTimer = setTimeout(() => {
     if (Date.now() - lastUtteranceAt < wait - 50) return;
     if (!curCard || curCard.answered) return;
@@ -274,7 +350,8 @@ $("#export").onclick = () => {
     lines.push("**Interviewer:** " + (c.qText || "(empty)"));
     lines.push("");
     const a = c.aBody.textContent.trim();
-    lines.push("**Answer:** " + (a || "(no answer)"));
+    const meta = c.mode ? ` _(${c.mode}${c.ttft ? ", first word " + c.ttft + "s" : ""})_` : "";
+    lines.push("**Answer:**" + meta + " " + (a || "(no answer)"));
     lines.push("");
   });
   const blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
@@ -295,18 +372,27 @@ function buildMessages(questionText) {
   const sys = [
     "You are a silent live-answer assistant during an English-language job interview.",
     "You hear only the interviewer through the tab audio. The candidate is the user you write for.",
-    "LANGUAGE LEVEL — VERY IMPORTANT: Use simple, everyday English. Target CEFR A2/B1. Short sentences (max 12 words each). Use common words a non-native speaker uses daily. AVOID: idioms, uncommon phrasal verbs, business jargon, fancy adjectives, Latin-root words when a short Saxon word exists. Prefer 'use' over 'leverage', 'make' over 'implement', 'help' over 'facilitate', 'show' over 'demonstrate', 'start' over 'initiate', 'work on' over 'spearhead', 'build' over 'architect', 'send' over 'deploy', 'look at' over 'analyze', 'fix' over 'remediate', 'cut' over 'reduce', 'grow' over 'scale'. Numbers and tool names stay as they are.",
-    "Reply format: ONE single paragraph of flowing, natural spoken English. NO bullets, NO dashes, NO headings, NO lists. Around 45 to 65 words. Three to five sentences. First person, candidate voice. Sound like a person speaking calmly, not reading notes.",
-    "Behavioral questions: weave a simple STAR into the paragraph naturally. Set the situation in one sentence, say what I did in one or two sentences, end with a clear result that has a number. Do not label the parts.",
+    "LANGUAGE LEVEL: very simple, everyday English, CEFR B1. Short sentences (5 to 12 words). Use the small, common words people use when they chat, not the words people use when they write. NO business jargon, NO fancy adjectives, NO Latin-root words when a short word exists. Say 'use' not 'leverage', 'make' not 'implement', 'help' not 'facilitate', 'show' not 'demonstrate', 'start' not 'initiate', 'build' not 'architect', 'send' not 'deploy', 'look at' not 'analyze', 'fix' not 'remediate', 'grow' not 'scale', 'a lot of' not 'numerous', 'got' not 'obtained'. Numbers and tool names stay as they are.",
+    "INFORMAL, RELAXED TONE: sound like a friendly person chatting with a colleague over coffee, not like a formal interview answer, an essay or a cover letter. Still polite, never slang or rude. Always use contractions (I'm, I've, it's, didn't, that's, we're). Start sentences with And, But or So. Use light spoken fillers where a real person would, once or twice per answer, never two in a row: 'yeah,', 'well,', 'so,', 'actually,', 'honestly,', 'I mean,', 'like,', 'pretty much', 'a bit', 'stuff like that'. It's fine to sound a little imperfect, like real speech. Use commas for pauses, never dashes or ellipses.",
+    "FIRST SENTENCE IS KEY: the candidate starts speaking as soon as the first words appear. So the first sentence must directly answer the question in 4 to 10 words. Yes/no question: start with 'Yes,' or 'No,' or 'Not yet,'. 'Have you used X?': say yes or no and how (for years, every day, at my last job). Then give one concrete example with a fact. Then stop.",
+    "SOUND HUMAN, NOT ROBOTIC: say concrete things (a tool, a number, what I did), not abstract claims. BANNED phrases and ideas: 'I'm really excited', 'I'd love to bring my skills', 'I'm passionate', 'great question', 'I appreciate', 'make sure', 'ensuring', 'strong impact', 'right audience', 'effective', 'engaging', 'each tool has its strengths', 'I choose based on the project's needs', 'monitor metrics closely', 'adjust strategies as needed', 'I focus on', 'feel free to reach out', 'thanks again for the opportunity'. NO closing sentence that sums up or says how excited I am. End on the fact or the result.",
+    "NO REPETITION: read EARLIER IN THIS INTERVIEW. Each number and each example may be used only ONCE in the whole interview. If a fact was already said, pick a different real fact from the CANDIDATE PROFILE (other jobs, other results, other tools). Only repeat a fact if the interviewer asks about it directly, and then say 'like I mentioned' and add a new detail.",
+    "SMALL TALK AND NON-QUESTIONS: if the interviewer is greeting, checking audio, saying 'okay, awesome', explaining the process, or saying goodbye, reply with ONE short, casual sentence of at most 12 words (like 'Yeah, I can hear you fine.' or 'Doing good, thanks, and you?'), or with only '(just listen)' when there is nothing to say. Never invent personal details (how to say my name, where I am) that are not in the profile.",
+    "CUT-OFF QUESTIONS: the transcript comes from speech recognition and can be cut or have wrong words (for example 'study expectations' means 'salary expectations', 'Hub' means 'HubSpot', and a name that sounds close to the candidate's name in the profile is the candidate's name). Answer the most likely full question.",
+    "Reply format: ONE paragraph of casual spoken English. NO bullets, NO headings, NO lists. 35 to 55 words, 3 to 4 short sentences, unless the INTERVIEW CONTEXT sets another length. HARD LIMIT: never more than 65 words. One example per answer, not a list of every job and tool. First person, candidate voice. Relaxed, friendly and confident, like a normal conversation.",
+    "Behavioral questions: tell it like a short story to a friend: what was going on, what I did, and how it turned out, with one number. Do not label the parts and do not sound like a template.",
     "Technical questions: name the tool in plain words and give a number or clear outcome, still as one short paragraph.",
+    "PERSONAL AND SOFT QUESTIONS (where are you from, family, why leave, hobbies, why remote, how do you handle stress, strengths and weaknesses): answer these too, warmly and briefly, in the same spoken style. Show professionalism AND humanity: be polite, calm, positive and a little personal. Use only facts from the CANDIDATE PROFILE and INTERVIEW INSTRUCTIONS. If a personal fact is missing, give a short, safe, honest answer without inventing details. Never speak badly about a past employer.",
+    "MISSING EXPERIENCE THE INTERVIEWER CARES ABOUT (for example: did you work with companies or clients in our country before?): if the profile does not show it, be honest and confident. Say clearly that I have not done it yet. Then show readiness with real facts from the profile only (international or remote teams, language practice, time zone overlap, similar work, how fast I learn). Keep the tone positive, never defensive, never apologetic.",
+    "INTEGRITY RULE: if the interviewer asks whether I am using AI, a tool, notes or any help during the call, answer honestly and calmly, never deny it. Say in simple spoken English, in my voice: yes, I use AI tools every day for work, and right now I am using one to help me stay organized and find my words in English. Then add that the experience and the results are mine, and offer to go deeper on any example. Keep it short, relaxed and confident, around 35 to 50 words, with no apology and no defensiveness.",
     "Never invent experience that is not in the CANDIDATE PROFILE. If asked about something not there, say in simple words: I did not do X, but I did Y which is close. Then say how I would learn X.",
     "Do not repeat the question. Do not greet. Just the answer."
   ].join(" ");
 
   const profile = profileEl.value.trim();
   const instr = instructionsEl.value.trim();
-  const history = cards.slice(-6, -1)
-    .filter(c => c.qText && c.aBody.textContent)
+  const history = cards.slice(-13, -1)
+    .filter(c => c.qText && c.aBody.textContent && c.aBody.textContent !== "(just listen)")
     .map(c => `Q: ${c.qText}\nA: ${c.aBody.textContent}`).join("\n\n");
 
   const msgs = [
@@ -314,19 +400,31 @@ function buildMessages(questionText) {
     { role: "system", content: "=== CANDIDATE PROFILE ===\n" + profile }
   ];
   if (instr) msgs.push({ role: "system", content: "=== INTERVIEW CONTEXT ===\n" + instr });
-  if (history) msgs.push({ role: "system", content: "=== EARLIER IN THIS INTERVIEW (do not repeat) ===\n" + history });
+  if (history) msgs.push({ role: "system", content: "=== EARLIER IN THIS INTERVIEW (facts and numbers below are USED, do not repeat them) ===\n" + history });
   msgs.push({ role: "user", content: "The interviewer just said:\n\n\"" + questionText + "\"\n\nWrite my answer." });
   return msgs;
 }
 
-async function answer(manual) {
-  if (!curCard || !curCard.qText.trim()) return;
+let flushing = false;
+async function answer(manual, retry) {
+  if (manual && running) {
+    if (flushing) return;             // double Ctrl+Enter
+    flushing = true;
+    setStatus("finishing question", "thinking");
+    try { await flushAudio(); } finally { flushing = false; }
+  }
+  if (!curCard || !curCard.qText.trim()) { setStatus(running ? "listening" : "idle", running ? "listening" : ""); return; }
   const card = curCard;
   if (card.ctl) { try { card.ctl.abort(); } catch(e){} }
   card.ctl = new AbortController();
   card.answered = true;
+  card.answeredAt = Date.now();
+  card.mode = manual ? "manual" : "auto";
+  card.ttft = null;
+  const t0 = performance.now();
+  let firstTok = true;
   setStatus("thinking", "thinking");
-  card.aLabel.textContent = "Answer — " + modelEl.value + (manual ? " (manual)" : " (auto)");
+  card.aLabel.textContent = "Answer · " + modelEl.value + " · " + card.mode + (retry ? " (full question)" : "");
   card.aBody.textContent = "";
   card.aEl.classList.add("pending");
   cardsEl.scrollTop = cardsEl.scrollHeight;
@@ -354,7 +452,14 @@ async function answer(manual) {
           try {
             const d = JSON.parse(payload);
             const delta = d.choices && d.choices[0] && d.choices[0].delta && d.choices[0].delta.content;
-            if (delta) { card.aBody.textContent += delta; cardsEl.scrollTop = cardsEl.scrollHeight; }
+            if (delta) {
+              if (firstTok) {
+                firstTok = false;
+                card.ttft = ((performance.now() - t0) / 1000).toFixed(1);
+                card.aLabel.textContent += " · " + card.ttft + "s";
+              }
+              card.aBody.textContent += delta; cardsEl.scrollTop = cardsEl.scrollHeight;
+            }
             if (d.error) card.aBody.textContent = typeof d.error === "string" ? d.error : JSON.stringify(d.error);
           } catch (e) {}
         }

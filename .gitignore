@@ -6,3 +6,5 @@ profile.md
 sessions/
 server.log
 *.md.bak
+instructions.md
+*.bak_*

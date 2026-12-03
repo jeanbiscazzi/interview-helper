@@ -1,7 +1,7 @@
 // Interview Helper service worker.
 // We intentionally DO NOT cache /stt or /llm — they are live proxy calls.
 // We cache only the shell so the app opens quickly offline (the LLM calls still need network).
-const CACHE = "ih-shell-v1";
+const CACHE = "ih-shell-v7";
 const SHELL = ["/", "/manifest.webmanifest", "/icon.svg"];
 
 self.addEventListener("install", (e) => {
@@ -20,7 +20,7 @@ self.addEventListener("activate", (e) => {
 
 self.addEventListener("fetch", (e) => {
   const url = new URL(e.request.url);
-  if (url.pathname.startsWith("/stt") || url.pathname.startsWith("/llm")) return;
+  if (url.pathname.startsWith("/stt") || url.pathname.startsWith("/llm") || url.pathname.startsWith("/warm")) return;
   if (e.request.method !== "GET") return;
   e.respondWith(
     fetch(e.request)
